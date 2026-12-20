@@ -1,134 +1,213 @@
 import os
 import sys
-from array import array
+from heapq import heappop, heappush
 
-# Maze shortest path, built for speed:
-# - each maze becomes one flat bytes grid padded with a wall border, so
-#   the four neighbours of a cell are pos-1, pos+1, pos-W, pos+W with no
-#   bounds checks and no row wrap-around
-# - bidirectional BFS expands the smaller frontier one level at a time;
-#   the first level that touches the other side's visited cells gives
-#   the shortest distance (minimum over that whole level)
-# - distances live in C int arrays, frontiers in plain lists
+# Maze shortest path, built for speed. Two exact searches, chosen by
+# wall density (counted in C via bytes.count):
+#
+# - Sparse mazes (open grids, pillar lattices, scattered random walls,
+#   rooms): A* with the Manhattan heuristic and a heap, ties broken
+#   toward larger g so it dives along a shortest route instead of
+#   flooding every equal-length path. On an open 500x600 grid this
+#   visits about a thousand cells where plain BFS visits all 300,000.
+#   A pop budget guards the trap case (a wall line with no gap looks
+#   sparse but has no path, so A* would flood its whole side): if the
+#   budget runs out, the maze falls back to bidirectional BFS.
+# - Dense mazes (perfect/looped mazes, serpentine corridors, dense
+#   random walls): bidirectional BFS expanding the smaller frontier
+#   one level at a time; the first level that touches the other
+#   side's visited cells gives the shortest distance (minimum over
+#   that whole level). It also settles no-path mazes by exhausting
+#   the smaller component.
+#
+# Both run on one flat bytes grid: the maze's own newlines act as the
+# wall between row ends, with a wall row padded above and below, so
+# neighbours are pos-1, pos+1, pos-W, pos+W with no bounds checks and
+# no wrap-around. A byte above '#' (35) is open ('.', 'S', 'E'); '#'
+# and '\n' are walls. Distances live in one plain list.
 
 
-def shortest(maze):
-    rows = maze.split(b"\n")
-    w = len(rows[0]) + 2
-    border = b"#" * w
-    grid = border + b"".join(b"#" + r + b"#" for r in rows) + border
-    start = grid.find(b"S")
-    goal = grid.find(b"E")
-    size = len(grid)
-    dist_f = array("i", [-1]) * size
-    dist_b = array("i", [-1]) * size
-    dist_f[start] = 0
-    dist_b[goal] = 0
+def _prep(maze):
+    nl = maze.find(b"\n")
+    width = (nl if nl >= 0 else len(maze)) + 1
+    grid = b"#" * width + maze + b"\n" + b"#" * width
+    return grid, width, grid.find(b"S"), grid.find(b"E")
+
+
+def _astar(grid, width, start, goal, budget):
+    """A* with Manhattan heuristic; None if the pop budget runs out."""
+    gr, gc = divmod(goal, width)
+    sr, sc = divmod(start, width)
+    h0 = abs(gr - sr) + abs(gc - sc)
+    dist = [-1] * len(grid)
+    dist[start] = 0
+    heap = [(h0, 0, start)]
+    pops = 0
+    while heap:
+        f, neg_g, pos = heappop(heap)
+        g = -neg_g
+        if dist[pos] != g:
+            continue
+        if pos == goal:
+            return g
+        pops += 1
+        if pops > budget:
+            return None
+        h = f - g
+        ng = g + 1
+        row, col = divmod(pos, width)
+        nb = pos - 1
+        if grid[nb] > 35 and (dist[nb] < 0 or ng < dist[nb]):
+            dist[nb] = ng
+            nh = h - 1 if col > gc else h + 1
+            heappush(heap, (ng + nh, -ng, nb))
+        nb = pos + 1
+        if grid[nb] > 35 and (dist[nb] < 0 or ng < dist[nb]):
+            dist[nb] = ng
+            nh = h - 1 if col < gc else h + 1
+            heappush(heap, (ng + nh, -ng, nb))
+        nb = pos - width
+        if grid[nb] > 35 and (dist[nb] < 0 or ng < dist[nb]):
+            dist[nb] = ng
+            nh = h - 1 if row > gr else h + 1
+            heappush(heap, (ng + nh, -ng, nb))
+        nb = pos + width
+        if grid[nb] > 35 and (dist[nb] < 0 or ng < dist[nb]):
+            dist[nb] = ng
+            nh = h - 1 if row < gr else h + 1
+            heappush(heap, (ng + nh, -ng, nb))
+    return -1
+
+
+def _bidir(grid, width, start, goal):
+    """Bidirectional BFS; dist holds +(d+1) forward, -(d+1) backward."""
+    dist = [0] * len(grid)
+    dist[start] = 1
+    dist[goal] = -1
     front_f = [start]
     front_b = [goal]
     depth_f = 0
     depth_b = 0
-    wall = 35  # '#'
+    w = width
     while front_f and front_b:
         if len(front_f) <= len(front_b):
             depth_f += 1
+            nd = depth_f + 1
             nxt = []
             append = nxt.append
             best = -1
             for pos in front_f:
                 nb = pos - 1
-                if grid[nb] != wall and dist_f[nb] < 0:
-                    other = dist_b[nb]
-                    if other >= 0:
-                        cand = depth_f + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv < 0:
+                        cand = depth_f - dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_f[nb] = depth_f
-                        append(nb)
                 nb = pos + 1
-                if grid[nb] != wall and dist_f[nb] < 0:
-                    other = dist_b[nb]
-                    if other >= 0:
-                        cand = depth_f + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv < 0:
+                        cand = depth_f - dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_f[nb] = depth_f
-                        append(nb)
                 nb = pos - w
-                if grid[nb] != wall and dist_f[nb] < 0:
-                    other = dist_b[nb]
-                    if other >= 0:
-                        cand = depth_f + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv < 0:
+                        cand = depth_f - dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_f[nb] = depth_f
-                        append(nb)
                 nb = pos + w
-                if grid[nb] != wall and dist_f[nb] < 0:
-                    other = dist_b[nb]
-                    if other >= 0:
-                        cand = depth_f + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv < 0:
+                        cand = depth_f - dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_f[nb] = depth_f
-                        append(nb)
             if best >= 0:
                 return best
             front_f = nxt
         else:
             depth_b += 1
+            nd = -(depth_b + 1)
             nxt = []
             append = nxt.append
             best = -1
             for pos in front_b:
                 nb = pos - 1
-                if grid[nb] != wall and dist_b[nb] < 0:
-                    other = dist_f[nb]
-                    if other >= 0:
-                        cand = depth_b + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv > 0:
+                        cand = depth_b + dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_b[nb] = depth_b
-                        append(nb)
                 nb = pos + 1
-                if grid[nb] != wall and dist_b[nb] < 0:
-                    other = dist_f[nb]
-                    if other >= 0:
-                        cand = depth_b + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv > 0:
+                        cand = depth_b + dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_b[nb] = depth_b
-                        append(nb)
                 nb = pos - w
-                if grid[nb] != wall and dist_b[nb] < 0:
-                    other = dist_f[nb]
-                    if other >= 0:
-                        cand = depth_b + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv > 0:
+                        cand = depth_b + dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_b[nb] = depth_b
-                        append(nb)
                 nb = pos + w
-                if grid[nb] != wall and dist_b[nb] < 0:
-                    other = dist_f[nb]
-                    if other >= 0:
-                        cand = depth_b + other
+                if grid[nb] > 35:
+                    dv = dist[nb]
+                    if dv == 0:
+                        dist[nb] = nd
+                        append(nb)
+                    elif dv > 0:
+                        cand = depth_b + dv - 1
                         if best < 0 or cand < best:
                             best = cand
-                    else:
-                        dist_b[nb] = depth_b
-                        append(nb)
             if best >= 0:
                 return best
             front_b = nxt
     return -1
+
+
+def shortest(maze):
+    grid, width, start, goal = _prep(maze)
+    size = len(maze)
+    if size >= 4096:
+        walls = maze.count(35)  # '#'
+        if walls == 0:
+            sr, sc = divmod(start, width)
+            gr, gc = divmod(goal, width)
+            return abs(gr - sr) + abs(gc - sc)
+        if walls * 5 <= size * 2:  # density <= 0.40: try A* first
+            got = _astar(grid, width, start, goal,
+                         budget=max(8192, size // 6))
+            if got is not None:
+                return got
+    return _bidir(grid, width, start, goal)
 
 
 def run(data):
